@@ -11,15 +11,20 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import so.ifsc.View.Publish;
 
-public class Rx implements Runnable{
-    private final BufferedReader leitor;
+/**
+ * Thread de recepção do cliente: lê mensagens do broker linha a linha,
+ * desserializa o JSON e despacha para o handler correto.
+ */
+public class Rx implements Runnable {
+
+    private static final Gson GSON = new Gson();
+
+    private final BufferedReader reader;
     private final Client client;
 
     public Rx(InputStream in, Client client) {
-//        baseado em json, le linha a linha -> converte de bytes para txt
-        this.leitor = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+        this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         this.client = client;
     }
 
@@ -27,68 +32,61 @@ public class Rx implements Runnable{
     public void run() {
         try {
             String line;
-            while ((line = leitor.readLine()) != null){
-//                JSON -> Obj - Message
-                Message msg = new Gson().fromJson(line, Message.class);
-//                System.out.println("Tudo do msg: "+msg);
-
-                switch (msg.type.toUpperCase()) {
-                    case "MESSAGE" -> {
-                        if (client.getPublishView() != null) {
-                            client.getPublishView().addMessage(msg);
-                        }
-                    }
-                    case "TOPICS_LIST" -> {
-                        List<String> topics = new Gson().fromJson(msg.payload, new TypeToken<List<String>>() {}.getType());
-
-                        Client.latestTopics = topics;
-                        Client.topicsUpdated = true;
-                        
-                        if (client.getPublishView() != null) {
-                            client.getPublishView().updateTopics(topics);
-                        }
-
-                        // NOVO: Atualiza a tela de Subscribe se estiver aberta
-                        if (client.getSubscribeView() != null) {
-                            client.getSubscribeView().updateTopics(topics);
-                        }
-                        
-                        if (client.getUnsubscribeView() != null) {
-                            client.getUnsubscribeView().updateTopics(topics);
-                        }
-                    }
-                    case "MY_TOPICS_LIST" -> { // Mude para o nome exato do tipo que seu servidor retorna para "LIST_MY_TOPICS"
-                        List<String> myTopics = new Gson().fromJson(msg.payload, new TypeToken<List<String>>() {}.getType());
-
-                        // Se a tela de Unsubscribe estiver aberta, atualiza ela dinamicamente!
-                        if (client.getUnsubscribeView() != null) {
-                            client.getUnsubscribeView().updateTopics(myTopics);
-                        }
-                    }
-                    case "CHALLENGE" -> {
-                        try {
-                            // Carrega o certificado assinado e transforma em Hex
-                            String certificadoHex = client.carregarCertificadoParaEnvio();
-
-                            Message authResp = new Message();
-                            authResp.type = "AUTH_RESPONSE";
-                            authResp.clientId = client.getClientId();
-                            authResp.payload = certificadoHex; // Transmite o certificado assinado via JSON
-
-                            client.send(authResp);
-                        } catch (Exception e) {
-                            System.out.println("Erro ao ler credenciais assinadas: " + e.getMessage());
-                        }
-                    }
-                    case "AUTH_SUCCESS" -> {
-                        // Abre a tela de Menu e fecha a de Init (Login efetuado com sucesso!)
-                        System.out.println("Autenticado com sucesso pelo Broker!");
-                    }
-                    default -> System.out.println("Não reconhecido: " + msg.type);
-                }
+            while ((line = reader.readLine()) != null) {
+                Message msg = GSON.fromJson(line, Message.class);
+                dispatch(msg);
             }
         } catch (IOException e) {
-            System.out.println("Desconectado do broker (Rx): " + e.getMessage());
+            System.err.println("Desconectado do broker: " + e.getMessage());
+        }
+    }
+
+    private void dispatch(Message msg) {
+        switch (msg.type.toUpperCase()) {
+            case "MESSAGE"      -> handleIncomingMessage(msg);
+            case "TOPICS_LIST"  -> handleTopicsList(msg);
+            case "CHALLENGE"    -> handleChallenge();
+            case "AUTH_SUCCESS" -> System.out.println("Autenticado com sucesso pelo broker.");
+            case "AUTH_FAILED"  -> System.err.println("Autenticação recusada pelo broker.");
+            default             -> System.err.println("Tipo de mensagem não reconhecido: " + msg.type);
+        }
+    }
+
+    private void handleIncomingMessage(Message msg) {
+        if (client.getPublishView() != null) {
+            client.getPublishView().addMessage(msg);
+        }
+    }
+
+    private void handleTopicsList(Message msg) {
+        List<String> topics = GSON.fromJson(msg.payload, new TypeToken<List<String>>() {}.getType());
+
+        Client.latestTopics = topics;
+        Client.topicsUpdated = true;
+
+        if (client.getPublishView() != null) {
+            client.getPublishView().updateTopics(topics);
+        }
+        if (client.getSubscribeView() != null) {
+            client.getSubscribeView().updateTopics(topics);
+        }
+        if (client.getUnsubscribeView() != null) {
+            client.getUnsubscribeView().updateTopics(topics);
+        }
+    }
+
+    private void handleChallenge() {
+        try {
+            String certHex = client.loadCertificateAsHex();
+
+            Message authResponse = new Message();
+            authResponse.type = "AUTH_RESPONSE";
+            authResponse.clientId = client.getClientId();
+            authResponse.payload = certHex;
+
+            client.send(authResponse);
+        } catch (Exception e) {
+            System.err.println("Erro ao carregar certificado para autenticação: " + e.getMessage());
         }
     }
 }
