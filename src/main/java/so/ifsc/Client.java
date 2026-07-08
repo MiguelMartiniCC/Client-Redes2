@@ -1,7 +1,11 @@
 package so.ifsc;
 
 import com.google.gson.Gson;
+import so.ifsc.Model.Message;
 import so.ifsc.Threads.Rx;
+import so.ifsc.View.Publish;
+import so.ifsc.View.Subscribe;
+import so.ifsc.View.Unsubscribe;
 
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -9,29 +13,33 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
-import so.ifsc.Model.Message;
-import so.ifsc.View.Publish;
-import so.ifsc.View.Subscribe;
-import so.ifsc.View.Unsubscribe;
 
+/**
+ * Representa a conexão do cliente com o broker.
+ * Responsável por estabelecer a conexão TCP, enviar mensagens e
+ * manter referências às views abertas para atualização de estado.
+ */
 public class Client {
-    public final String host;
+
+    private static final Gson GSON = new Gson();
+
+    // Compartilhado entre threads: última lista de tópicos recebida do broker
+    public static List<String> latestTopics = new ArrayList<>();
+    public static volatile boolean topicsUpdated = false;
+
+    private final String host;
     private final int port;
-    public String clientId;
-    private String certPath; // Passa a guardar o caminho para o arquivo .crt do cliente
-    private PrintWriter writer;
+    private final String clientId;
+    private final String certPath;
 
     private Socket socket;
+    private PrintWriter writer;
 
     private Publish publishView;
     private Subscribe subscribeView;
     private Unsubscribe unsubscribeView;
-
-    public static List<String> latestTopics = new ArrayList<>();
-    public static volatile boolean topicsUpdated = false;
 
     public Client(String host, int port, String clientId, String certPath) {
         this.host = host;
@@ -40,64 +48,38 @@ public class Client {
         this.certPath = certPath;
     }
 
+    /**
+     * Abre a conexão TCP com o broker, envia CONNECT e inicia a thread de recepção.
+     */
     public void connect() throws Exception {
-        // 1. CONEXÃO DIRETA: Conecta de forma limpa usando Sockets padrão de Redes
         this.socket = new Socket(host, port);
-
-        // 2. Cria o canal de escrita para mandar o JSON textualmente
         this.writer = new PrintWriter(this.socket.getOutputStream(), true);
 
-        // 3. Envia o comando inicial de conexão informando apenas o seu ID
-        Message connect = new Message();
-        connect.type = "CONNECT";
-        connect.clientId = clientId;
+        Message connectMsg = new Message();
+        connectMsg.type = "CONNECT";
+        connectMsg.clientId = clientId;
+        send(connectMsg);
 
-        send(connect);
-
-        // 4. Inicializa a thread de recepção (Rx) para ouvir a resposta ou o DESAFIO do Broker
         new Thread(new Rx(this.socket.getInputStream(), this)).start();
     }
-    public String carregarCertificadoParaEnvio() throws Exception {
-        // Lê os bytes puros do arquivo .crt do cliente (que foi assinado offline pelo servidor)
-        byte[] certBytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(this.certPath));
 
-        // Converte para String Hexadecimal para trafegar com segurança dentro do campo 'payload' do JSON
-        StringBuilder hexString = new StringBuilder();
+    /**
+     * Lê os bytes do arquivo .crt e os converte para string hexadecimal,
+     * pronto para ser enviado no campo {@code payload} do JSON.
+     */
+    public String loadCertificateAsHex() throws Exception {
+        byte[] certBytes = Files.readAllBytes(Paths.get(certPath));
+        StringBuilder hex = new StringBuilder();
         for (byte b : certBytes) {
-            String hex = Integer.toHexString(0xff & b);
-            if (hex.length() == 1) hexString.append('0');
-            hexString.append(hex);
+            String h = Integer.toHexString(0xff & b);
+            if (h.length() == 1) hex.append('0');
+            hex.append(h);
         }
-        return hexString.toString();
+        return hex.toString();
     }
-    // Método que calcula localmente SHA256(Nonce + Certificado)
-    public String calcularHashDesafio(String nonce, String caminhoCertificado) throws Exception {
-        // Lê o conteúdo binário do arquivo .crt do usuário selecionado na interface
-        String conteudoCertificado = new String(Files.readAllBytes(Paths.get(caminhoCertificado)), StandardCharsets.UTF_8);
-
-        // Concatena o Nonce dinâmico descartável gerado pelo servidor com o segredo
-        String combinacao = nonce + conteudoCertificado.trim();
-
-        // Gera a assinatura SHA-256 no braço
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] hashBytes = digest.digest(combinacao.getBytes(StandardCharsets.UTF_8));
-
-        StringBuilder hexString = new StringBuilder();
-        for (byte b : hashBytes) {
-            String hex = Integer.toHexString(0xff & b);
-            if (hex.length() == 1) hexString.append('0');
-            hexString.append(hex);
-        }
-        return hexString.toString();
-    }
-
-    public void setPublishView(Publish publishView) { this.publishView = publishView; }
-    public Publish getPublishView() { return this.publishView; }
-    public Socket getSocket() { return socket; }
 
     public void send(Message msg) {
-        String json = new Gson().toJson(msg);
-        writer.println(json);
+        writer.println(GSON.toJson(msg));
     }
 
     public void disconnect() {
@@ -106,14 +88,24 @@ public class Client {
                 socket.close();
             }
         } catch (IOException e) {
-            System.out.println("Erro ao fechar conexão: " + e.getMessage());
+            System.err.println("Erro ao fechar conexão: " + e.getMessage());
         }
     }
 
-    public String getClientId() { return clientId; }
-    public void setSubscribeView(Subscribe subscribeView) { this.subscribeView = subscribeView; }
-    public Subscribe getSubscribeView() { return this.subscribeView; }
-    public String getCertPath() { return certPath; }
-    public Unsubscribe getUnsubscribeView() { return unsubscribeView; }
-    public void setUnsubscribeView(Unsubscribe unsubscribeView) { this.unsubscribeView = unsubscribeView; }
+    // -------------------------------------------------------------------------
+    // Getters e setters de views
+    // -------------------------------------------------------------------------
+
+    public String getClientId()   { return clientId; }
+    public String getCertPath()   { return certPath; }
+    public Socket getSocket()     { return socket; }
+
+    public Publish getPublishView()                    { return publishView; }
+    public void setPublishView(Publish publishView)    { this.publishView = publishView; }
+
+    public Subscribe getSubscribeView()                    { return subscribeView; }
+    public void setSubscribeView(Subscribe subscribeView)  { this.subscribeView = subscribeView; }
+
+    public Unsubscribe getUnsubscribeView()                        { return unsubscribeView; }
+    public void setUnsubscribeView(Unsubscribe unsubscribeView)    { this.unsubscribeView = unsubscribeView; }
 }
